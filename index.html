@@ -3188,7 +3188,7 @@ function openViewer(recs,opts={}){
   const tOp=ctl('Terrain ',Object.assign($('input'),{type:'range',min:0,max:100,step:5,value:45}));
   const tBase=ctl('',$('select'));[['topo','Topo map'],['imagery','Imagery'],['shaded','Shaded relief'],['none','Elevation colours']].forEach(([v,t])=>tBase.append(new Option(t,v)));
   const sOp=ctl('Sections ',Object.assign($('input'),{type:'range',min:20,max:100,step:5,value:100}));
-  const cbs={};[['fit','Fit sections to terrain'],['fault','Faults'],['water table','Water table'],['well','Wells'],['contact','Contacts'],['ground','Lines without rock layers'],['labels','Labels'],['holes','Boreholes']].forEach(([k,t])=>{const i=Object.assign($('input'),{type:'checkbox',checked:true});cbs[k]=i;ctl('',i).after(document.createTextNode(' '+t))});
+  const cbs={};[['fit','Fit sections to terrain'],['fault','Faults'],['water table','Water table'],['well','Wells'],['contact','Contacts'],['ground','Lines without rock layers'],['labels','Labels'],['holes','Boreholes'],['clip','Clip to map view']].forEach(([k,t])=>{const i=Object.assign($('input'),{type:'checkbox',checked:true});cbs[k]=i;ctl('',i).after(document.createTextNode(' '+t))});
   const bt=(t,f,ttl)=>{const b=$('button',null,t);b.onclick=f;if(ttl)b.title=ttl;bar.append(b);return b};
   bt('Reset view',()=>{resetView();draw()});bt('Map view (top)',()=>{cam.pitch=89;draw()});bt('From south',()=>{cam.yaw=0;cam.pitch=12;draw()});bt('From east',()=>{cam.yaw=90;cam.pitch=12;draw()});
   bt('3-D GeoJSON (m)',()=>dl(JSON.stringify(slTo3D(recs,'m')),'sections_3d_m.geojson','application/geo+json'),'Every section as vertical 3-D polygons; z in metres');
@@ -3206,7 +3206,15 @@ function openViewer(recs,opts={}){
     [null],['↓ S',()=>pan(0,-1,0),'Pan south (S / ↓)'],[null],['▼ Down',()=>pan(0,0,-1),'Move down (E / PgDn)'],['－',()=>zoom(1.25),'Zoom out (−)']].forEach(([t,f,ttl])=>{if(!t){pad.append($('span'));return}const b=$('button',null,t);b.title=ttl;b.onclick=()=>{f();draw()};pad.append(b)});main.append(pad);
 
   /* ---- data & scene ---- */
-  const allLL=[...recs.flatMap(r=>r.trace),...(opts.lines||[]).flatMap(f=>f.coords)];if(opts.ring)allLL.push(...opts.ring);
+/* A section drawn in full can run far outside the rectangle the view was opened from, and the
+   scene, the terrain and the boreholes were being dragged out with it.  When the view comes from
+   a map rectangle or a drawn area, that rectangle sets the extent and each curtain is clipped to
+   it; untick "Clip to map view" to see the sections whole. */
+  const CLIP=opts.ring&&opts.ring.length?{w:Math.min(...opts.ring.map(p=>p[0])),e:Math.max(...opts.ring.map(p=>p[0])),
+    s:Math.min(...opts.ring.map(p=>p[1])),n:Math.max(...opts.ring.map(p=>p[1]))}:null;
+  const inClip=(lon,lat)=>!CLIP||(lon>=CLIP.w&&lon<=CLIP.e&&lat>=CLIP.s&&lat<=CLIP.n);
+  const allLL=CLIP?[[CLIP.w,CLIP.s],[CLIP.e,CLIP.n]]
+    :[...recs.flatMap(r=>r.trace),...(opts.lines||[]).flatMap(f=>f.coords)];
   let W=Math.min(...allLL.map(p=>p[0])),E=Math.max(...allLL.map(p=>p[0])),S=Math.min(...allLL.map(p=>p[1])),N=Math.max(...allLL.map(p=>p[1]));
   const padD=Math.max((E-W),(N-S))*0.08+0.01;W-=padD;E+=padD;S-=padD;N+=padD;
   const lon0=(W+E)/2,lat0=(S+N)/2,kx=111320*Math.cos(lat0*Math.PI/180),ky=110950;const toXZ=(lon,lat)=>[(lon-lon0)*kx,-(lat-lat0)*ky];
@@ -3223,11 +3231,38 @@ function openViewer(recs,opts={}){
   const white=texFrom(Object.assign(document.createElement('canvas'),{width:2,height:2}));
 
   /* curtains */
-  const curt=recs.map(r=>{const tx=sectionCanvas(r,{hide:{}});const L=r.length_m||1;const B=bendStations(r);const st=[...new Set([...B,...Array.from({length:Math.max(2,Math.ceil(L/250))+1},(_,i)=>Math.min(L,i*250))])].sort((a,b)=>a-b);
-    const P=[],UV=[],C=[],I=[],pts=[];st.forEach((s,i)=>{const [lon,lat]=stationLL(r,s);const [x,z]=toXZ(lon,lat);P.push(x,tx.z1/FT,z, x,tx.z0/FT,z);UV.push(s/L,0, s/L,1);C.push(1,1,1,1, 1,1,1,1);pts.push({s,x,z});if(i)I.push(2*i-2,2*i-1,2*i, 2*i-1,2*i+1,2*i)});
-    return {r,tx,tex:texFrom(tx.c),p:buf(P,3),uv:buf(UV,2),c:buf(C,4),i:ibuf(I),pts,z0:tx.z0/FT,z1:tx.z1/FT,fit:0}});
+  const stationsOf=r=>{const L=r.length_m||1;const B=bendStations(r);
+    return [...new Set([...B,...Array.from({length:Math.max(2,Math.ceil(L/250))+1},(_,i)=>Math.min(L,i*250))])].sort((a,b)=>a-b)};
+  /* the stations inside the rectangle, as one or more runs; a run ends on the boundary itself,
+     found by bisection, so the curtain stops at the edge rather than one sample short or long */
+  function stationRuns(r,clip){const st=stationsOf(r);
+    if(!clip||!CLIP)return [st];
+    const ok=st.map(s=>{const [lo,la]=stationLL(r,s);return inClip(lo,la)});
+    const edge=(a,b)=>{let lo=a,hi=b;for(let k=0;k<14;k++){const m=(lo+hi)/2;const [x,y]=stationLL(r,m);if(inClip(x,y))lo=m;else hi=m}return lo};
+    const runs=[];let cur=null;
+    for(let i=0;i<st.length;i++){
+      if(ok[i]){if(!cur){cur=[];if(i)cur.push(edge(st[i],st[i-1]))}cur.push(st[i])}
+      else if(cur){cur.push(edge(st[i-1],st[i]));runs.push(cur);cur=null}}
+    if(cur)runs.push(cur);
+    return runs.filter(a=>a.length>1)}
+  /* one canvas and one GL texture per section, shared by its runs.  Kept in a map local to this
+     viewer: a texture belongs to this GL context and must not outlive it. */
+  const texCache=new Map();
+  const texOf=r=>{let e=texCache.get(r);if(!e){const tx=sectionCanvas(r,{hide:{}});e={tx,tex:texFrom(tx.c)};texCache.set(r,e)}return e};
+  let curt=[];
+  function buildCurtains(clip){curt=[];
+    recs.forEach(r=>{const {tx,tex}=texOf(r);const L=r.length_m||1;
+      stationRuns(r,clip).forEach(st=>{
+        const P=[],UV=[],C=[],I=[],pts=[];
+        st.forEach((sv,i)=>{const [lon,lat]=stationLL(r,sv);const [x,z]=toXZ(lon,lat);
+          P.push(x,tx.z1/FT,z, x,tx.z0/FT,z);UV.push(sv/L,0, sv/L,1);C.push(1,1,1,1, 1,1,1,1);pts.push({s:sv,x,z});
+          if(i)I.push(2*i-2,2*i-1,2*i, 2*i-1,2*i+1,2*i)});
+        curt.push({r,tx,tex,p:buf(P,3),uv:buf(UV,2),c:buf(C,4),i:ibuf(I),pts,z0:tx.z0/FT,z1:tx.z1/FT,fit:0,
+          end0:st[0]<=1,end1:st[st.length-1]>=L-1})})})}
+  buildCurtains(!!CLIP);
   const dzOf=o=>cbs.fit.checked?(o.fit||0):0;
-  const redrawTextures=()=>{const hide={fault:!cbs.fault.checked,'water table':!cbs['water table'].checked,well:!cbs.well.checked,contact:!cbs.contact.checked};curt.forEach(o=>{const t=sectionCanvas(o.r,{hide});gl.bindTexture(gl.TEXTURE_2D,o.tex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,t.c)})};
+  const redrawTextures=()=>{const hide={fault:!cbs.fault.checked,'water table':!cbs['water table'].checked,well:!cbs.well.checked,contact:!cbs.contact.checked};
+    const done=new Set();curt.forEach(o=>{if(done.has(o.r))return;done.add(o.r);const t=sectionCanvas(o.r,{hide});gl.bindTexture(gl.TEXTURE_2D,o.tex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,t.c)})};
 
   /* reference grid + elevation axis */
   const nice=v=>{const p=10**Math.floor(Math.log10(v)),m=v/p;return (m<1.5?1:m<3?2:m<7?5:10)*p};
@@ -3292,9 +3327,11 @@ function openViewer(recs,opts={}){
 
   /* undigitized section lines draped on the ground */
   let ground=null;const groundLabels=[];
-  function buildGround(){const P=[],C=[];groundLabels.length=0;(opts.lines||[]).forEach(f=>{const cs=f.coords;const col=f.color||'#7a3fb0';const rgb=[1,3,5].map(i=>parseInt(col.substr(i,2),16)/255);
+  function buildGround(){const P=[],C=[];groundLabels.length=0;const clipOn=!!CLIP&&cbs.clip.checked;(opts.lines||[]).forEach(f=>{const cs=f.coords;const col=f.color||'#7a3fb0';const rgb=[1,3,5].map(i=>parseInt(col.substr(i,2),16)/255);
       const dens=[];for(let i=0;i<cs.length;i++){if(i){const a=cs[i-1],b=cs[i];const n=Math.max(1,Math.ceil(Math.hypot((b[0]-a[0])*kx,(b[1]-a[1])*ky)/300));for(let k=1;k<n;k++)dens.push([a[0]+(b[0]-a[0])*k/n,a[1]+(b[1]-a[1])*k/n])}dens.push(cs[i])}
-      const zf=p=>{const h=sampleH(p[0],p[1]);return (h==null?zhi:h)+15};for(let i=1;i<dens.length;i++){const a=dens[i-1],b=dens[i];const [xa,za]=toXZ(...a),[xb,zb]=toXZ(...b);P.push(xa,zf(a),za,xb,zf(b),zb);C.push(...rgb,1,...rgb,1)}
+      const zf=p=>{const h=sampleH(p[0],p[1]);return (h==null?zhi:h)+15};for(let i=1;i<dens.length;i++){const a=dens[i-1],b=dens[i];
+        if(clipOn&&!(inClip(a[0],a[1])||inClip(b[0],b[1])))continue;
+        const [xa,za]=toXZ(...a),[xb,zb]=toXZ(...b);P.push(xa,zf(a),za,xb,zf(b),zb);C.push(...rgb,1,...rgb,1)}
       const m=dens[Math.floor(dens.length/2)];groundLabels.push({x:toXZ(...m)[0],y:zf(m),z:toXZ(...m)[1],t:f.name||''})});
     ground=P.length?{p:buf(P,3),c:buf(C,4),uv:buf(new Array(P.length/3*2).fill(0),2)}:null}
   buildGround();buildWells();
@@ -3325,7 +3362,7 @@ function openViewer(recs,opts={}){
     if(wellsGL&&cbs.holes.checked)bindDraw(wellsGL,gl.LINES,1,null);
     const ta=tOp.value/100;if(terr&&ta>0){gl.depthMask(ta>.97);gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(1,1);bindDraw(terr,gl.TRIANGLES,ta,terr.tex);gl.disable(gl.POLYGON_OFFSET_FILL);gl.depthMask(true)}
     /* overlays */
-    labs.replaceChildren();if(cbs.labels.checked){curt.forEach(o=>{const r=o.r;const a=o.pts[0],b=o.pts[o.pts.length-1];[[a,r.a||''],[b,r.b||'']].forEach(([p,t])=>{if(!t)return;const q=project(p.x,(o.z1+dzOf(o))*ve,p.z);if(q){const d=$('div','x3-lab',t);d.style.left=q[0]+'px';d.style.top=(q[1]-4)+'px';labs.append(d)}})});
+    labs.replaceChildren();if(cbs.labels.checked){curt.forEach(o=>{const r=o.r;const a=o.pts[0],b=o.pts[o.pts.length-1];[[a,o.end0?(r.a||''):''],[b,o.end1?(r.b||''):'']].forEach(([p,t])=>{if(!t)return;const q=project(p.x,(o.z1+dzOf(o))*ve,p.z);if(q){const d=$('div','x3-lab',t);d.style.left=q[0]+'px';d.style.top=(q[1]-4)+'px';labs.append(d)}})});
       if(cbs.ground.checked&&groundLabels.length<=12)groundLabels.forEach(g=>{const q=project(g.x,g.y*ve,g.z);const tt=(g.t||'').replace(/,.*$/,'');if(q&&tt&&!/^cross.section line$/i.test(tt)){const d=$('div','x3-lab',g.t.replace(/,.*$/,''));d.style.fontWeight='normal';d.style.fontSize='10px';d.style.color='#5b2a86';d.style.left=q[0]+'px';d.style.top=q[1]+'px';labs.append(d)}})}
     axTicks.forEach(z=>{const q=project(axX+gstep*.07,z*ve,axZ);if(q){const d=$('div','x3-ax',(Math.round(z*FT/10)*10).toLocaleString()+' ft');d.style.left=q[0]+'px';d.style.top=q[1]+'px';labs.append(d)}});
     const g=nArrow.querySelector('#x3na');if(g)g.setAttribute('transform',`rotate(${cam.pitch>88?cam.yaw:cam.yaw})`)}
@@ -3359,6 +3396,8 @@ function openViewer(recs,opts={}){
   veIn.oninput=()=>{const old=ve;ve=+veIn.value;veOut.textContent=ve+'×';cam.t[1]=cam.t[1]/old*ve;draw()};
   [tOp,sOp].forEach(i=>i.oninput=draw);tBase.onchange=()=>setBase();
   ['fault','water table','well','contact'].forEach(k=>cbs[k].onchange=()=>{redrawTextures();draw()});cbs.ground.onchange=draw;cbs.fit.onchange=draw;cbs.labels.onchange=draw;cbs.holes.onchange=draw;
+  if(!CLIP){cbs.clip.checked=false;cbs.clip.disabled=true;cbs.clip.parentNode.style.display='none'}
+  cbs.clip.onchange=()=>{buildCurtains(cbs.clip.checked);if(hfield)fitCurtains();buildGround();draw()};
   const ro=new ResizeObserver(draw);ro.observe(main);V.ro=ro;V.keyEsc=e=>{if(e.key==='Escape')closeViewer()};document.addEventListener('keydown',V.keyEsc);
 
   /* legend */
