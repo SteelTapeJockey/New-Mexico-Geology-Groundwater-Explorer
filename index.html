@@ -3227,7 +3227,19 @@ function openViewer(recs,opts={}){
   const A={p:gl.getAttribLocation(prog,'p'),uv:gl.getAttribLocation(prog,'uv'),col:gl.getAttribLocation(prog,'col')},U={M:gl.getUniformLocation(prog,'M'),ve:gl.getUniformLocation(prog,'ve'),zoff:gl.getUniformLocation(prog,'zoff'),tex:gl.getUniformLocation(prog,'tex'),useTex:gl.getUniformLocation(prog,'useTex'),alpha:gl.getUniformLocation(prog,'alpha')};
   const buf=(arr,size)=>{const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(arr),gl.STATIC_DRAW);return {b,size,n:arr.length/size}};
   const ibuf=arr=>{const b=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,b);let mx=0;for(let i=0;i<arr.length;i++)if(arr[i]>mx)mx=arr[i];const big=mx>65535;const ext=big&&gl.getExtension('OES_element_index_uint');gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,big?new Uint32Array(arr):new Uint16Array(arr),gl.STATIC_DRAW);return {b,n:arr.length,type:big?gl.UNSIGNED_INT:gl.UNSIGNED_SHORT,ok:!big||!!ext}};
-  const texFrom=src=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,src);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);return t};
+  const ANI=gl.getExtension('EXT_texture_filter_anisotropic')||gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic')||gl.getExtension('MOZ_EXT_texture_filter_anisotropic');
+  const ANIMAX=ANI?gl.getParameter(ANI.MAX_TEXTURE_MAX_ANISOTROPY_EXT):1;
+  const MAXTEX=gl.getParameter(gl.MAX_TEXTURE_SIZE)||2048;
+  const texFrom=(src,mip)=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,src);
+    /* a mipmapped, anisotropically filtered basemap is the difference between crisp ground at a
+       grazing angle and a shimmering mess; WebGL 1 only allows it on a power-of-two texture */
+    if(mip){gl.generateMipmap(gl.TEXTURE_2D);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+      if(ANI)gl.texParameterf(gl.TEXTURE_2D,ANI.TEXTURE_MAX_ANISOTROPY_EXT,Math.min(8,ANIMAX))}
+    else gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);return t};
+  const potCanvas=(src,cap)=>{const S=Math.min(MAXTEX,cap||4096,1<<Math.ceil(Math.log2(Math.max(src.width,src.height))));
+    const c=document.createElement('canvas');c.width=c.height=S;const g=c.getContext('2d');
+    g.imageSmoothingEnabled=true;g.imageSmoothingQuality='high';g.drawImage(src,0,0,S,S);return c};
   const white=texFrom(Object.assign(document.createElement('canvas'),{width:2,height:2}));
 
   /* curtains */
@@ -3281,17 +3293,36 @@ function openViewer(recs,opts={}){
      so old datums, diagrammatic sections and small trace errors still sit on the ground */
   function fitCurtains(){const sh=[];curt.forEach(o=>{const G=groundOf(o.r);const d=[];G.forEach(q=>{const [lon,lat]=stationLL(o.r,q[0]);const h=sampleH(lon,lat);if(h!=null&&isFinite(h))d.push(h-q[1]/FT)});d.sort((a,b)=>a-b);o.fit=d.length?d[Math.floor(d.length/2)]:0;sh.push(Math.abs(o.fit))});
     sh.sort((a,b)=>a-b);return sh.length?Math.round(sh[Math.floor(sh.length/2)]*FT):0}
-  async function buildTerrain(){let z=Math.max(6,Math.min(12,Math.floor(Math.log2(360*4/(E-W)))));let tx0,tx1,ty0,ty1;for(;;){tx0=Math.floor(lon2x(W,z));tx1=Math.floor(lon2x(E,z));ty0=Math.floor(lat2y(N,z));ty1=Math.floor(lat2y(S,z));if((tx1-tx0+1)*(ty1-ty0+1)<=36||z<=5)break;z--}
+  async function buildTerrain(){let z=Math.max(6,Math.min(14,Math.floor(Math.log2(360*4/(E-W)))));let tx0,tx1,ty0,ty1;for(;;){tx0=Math.floor(lon2x(W,z));tx1=Math.floor(lon2x(E,z));ty0=Math.floor(lat2y(N,z));ty1=Math.floor(lat2y(S,z));if((tx1-tx0+1)*(ty1-ty0+1)<=48||z<=5)break;z--}
     stat.textContent='Loading terrain…';const hc=await mosaic(TERR,z,tx0,tx1,ty0,ty1);if(!hc){stat.textContent='Terrain tiles could not be loaded (offline?) — sections shown without terrain.';return}
     let d;try{d=hc.getContext('2d').getImageData(0,0,hc.width,hc.height).data}catch(e){stat.textContent='Terrain blocked by the browser.';return}
     hfield={z,x0:tx0,y0:ty0,w:hc.width,h:hc.height,d};const medShift=fitCurtains();
-    const n=Math.min(220,Math.round(Math.sqrt(hc.width*hc.height)/2));const P=[],UV=[],C=[],I=[];let hmin=Infinity,hmax=-Infinity;const Hs=[];
-    for(let j=0;j<=n;j++)for(let i=0;i<=n;i++){const lon=W+(E-W)*i/n,lat=N-(N-S)*j/n;const h=sampleH(lon,lat);Hs.push(h);hmin=Math.min(hmin,h);hmax=Math.max(hmax,h)}
-    for(let j=0;j<=n;j++)for(let i=0;i<=n;i++){const lon=W+(E-W)*i/n,lat=N-(N-S)*j/n;const [x,zq]=toXZ(lon,lat);const h=Hs[j*(n+1)+i];P.push(x,h,zq);UV.push((lon2x(lon,z)-tx0)/(tx1-tx0+1),(lat2y(lat,z)-ty0)/(ty1-ty0+1));
-      const t=(h-hmin)/((hmax-hmin)||1);C.push(.35+.5*t,.55+.25*t,.3+.45*t,1);if(i<n&&j<n){const a=j*(n+1)+i;I.push(a,a+n+1,a+1,a+1,a+n+1,a+n+2)}}
-    terr={p:buf(P,3),uv:buf(UV,2),c:buf(C,4),i:ibuf(I),tex:null,z,tx0,tx1,ty0,ty1};zlo=Math.min(zlo,hmin);zhi=Math.max(zhi,hmax);
-    await setBase();buildGround();buildWells();stat.textContent='Terrain: AWS Terrarium elevation tiles (zoom '+z+'). Basemap © Esri. Sections fitted to terrain (median shift '+medShift.toLocaleString()+' ft; untick “Fit sections to terrain” to see published elevations).';draw()}
-  async function setBase(){if(!terr)return;terr.tex=null;const k=tBase.value;if(k==='none'){draw();return}const c=await mosaic(BASE[k],terr.z,terr.tx0,terr.tx1,terr.ty0,terr.ty1);if(c){try{terr.tex=texFrom(c)}catch(e){terr.tex=null}}draw()}
+    /* The basemap no longer borrows the elevation grid: imagery is read at the highest zoom whose
+       tiles still fit a sensible texture, which for a county-sized view is three or four zoom
+       levels sharper than the elevation tiles. */
+    const small=Math.max(screen.width||0,screen.height||0)<900;
+    const MAXDIM=Math.min(MAXTEX,small?2048:4096),MAXTILES=small?36:120;
+    let bz=Math.min(17,z+5),btx0,btx1,bty0,bty1;
+    for(;;){btx0=Math.floor(lon2x(W,bz));btx1=Math.floor(lon2x(E,bz));bty0=Math.floor(lat2y(N,bz));bty1=Math.floor(lat2y(S,bz));
+      if(((btx1-btx0+1)*(bty1-bty0+1)<=MAXTILES&&Math.max(btx1-btx0+1,bty1-bty0+1)*256<=MAXDIM)||bz<=z)break;bz--}
+    BASEG={z:bz,tx0:btx0,tx1:btx1,ty0:bty0,ty1:bty1,cap:MAXDIM};
+    let hmin=Infinity,hmax=-Infinity;
+    /* two meshes over the same ground: the fine one when the view is still, a quarter-cost one
+       while it is being moved */
+    const mesh=nn=>{const P=[],UV=[],C=[],I=[],Hs=[];
+      for(let j=0;j<=nn;j++)for(let i=0;i<=nn;i++){const lon=W+(E-W)*i/nn,lat=N-(N-S)*j/nn;const h=sampleH(lon,lat);Hs.push(h);hmin=Math.min(hmin,h);hmax=Math.max(hmax,h)}
+      for(let j=0;j<=nn;j++)for(let i=0;i<=nn;i++){const lon=W+(E-W)*i/nn,lat=N-(N-S)*j/nn;const [x,zq]=toXZ(lon,lat);const h=Hs[j*(nn+1)+i];P.push(x,h,zq);
+        UV.push((lon2x(lon,bz)-btx0)/(btx1-btx0+1),(lat2y(lat,bz)-bty0)/(bty1-bty0+1));
+        const t=(h-hmin)/((hmax-hmin)||1);C.push(.35+.5*t,.55+.25*t,.3+.45*t,1);if(i<nn&&j<nn){const a=j*(nn+1)+i;I.push(a,a+nn+1,a+1,a+1,a+nn+1,a+nn+2)}}
+      return {p:buf(P,3),uv:buf(UV,2),c:buf(C,4),i:ibuf(I)}};
+    const n=Math.min(220,Math.round(Math.sqrt(hc.width*hc.height)/2));
+    const fine=mesh(n);const coarse=mesh(Math.max(40,Math.round(n/2)));
+    terr=Object.assign(fine,{lo:coarse,tex:null,z,tx0,tx1,ty0,ty1});zlo=Math.min(zlo,hmin);zhi=Math.max(zhi,hmax);
+    await setBase();buildGround();buildWells();stat.textContent='Terrain: AWS Terrarium elevation tiles (zoom '+z+'); imagery at zoom '+BASEG.z+'. Basemap © Esri. Sections fitted to terrain (median shift '+medShift.toLocaleString()+' ft; untick “Fit sections to terrain” to see published elevations).';draw()}
+  let BASEG=null;
+  async function setBase(){if(!terr||!BASEG)return;terr.tex=null;const k=tBase.value;if(k==='none'){draw();return}
+    const c=await mosaic(BASE[k],BASEG.z,BASEG.tx0,BASEG.tx1,BASEG.ty0,BASEG.ty1);
+    if(c){try{const pc=potCanvas(c,BASEG.cap);terr.tex=texFrom(pc,true)}catch(e){try{terr.tex=texFrom(c)}catch(e2){terr.tex=null}}}draw()}
 
   /* ---- boreholes: every well in the Geophysical logs tab that falls in this view and has a
      total depth, drawn as a stick from its collar down to that depth, coloured by what is held.
@@ -3345,26 +3376,35 @@ function openViewer(recs,opts={}){
   function matrices(){const w=cv.clientWidth,h=cv.clientHeight;const yr=cam.yaw*Math.PI/180,pr=cam.pitch*Math.PI/180;eye=[cam.t[0]+cam.dist*Math.cos(pr)*Math.sin(yr),cam.t[1]+cam.dist*Math.sin(pr),cam.t[2]+cam.dist*Math.cos(pr)*Math.cos(yr)];
     const up=cam.pitch>88?[Math.sin(yr)*-1,0,-Math.cos(yr)]:[0,1,0];const Vm=lookAt(eye,cam.t,cam.pitch>88?[-Math.sin(yr),0,-Math.cos(yr)]:up);const Pm=persp(45*Math.PI/180,w/Math.max(h,1),cam.dist/500,cam.dist*20+spanM*5);MVP=mul(Pm,Vm);return {w,h}}
   function project(x,y,z){const m=MVP;const X=m[0]*x+m[4]*y+m[8]*z+m[12],Y=m[1]*x+m[5]*y+m[9]*z+m[13],Wc=m[3]*x+m[7]*y+m[11]*z+m[15];if(Wc<=0)return null;return [(X/Wc*.5+.5)*cv.clientWidth,(1-(Y/Wc*.5+.5))*cv.clientHeight]}
-  function pan(dx,dy,dz){const st=cam.dist*0.08;cam.t[0]+=dx*st;cam.t[2]-=dy*st;cam.t[1]+=dz*st}
-  function zoom(f){cam.dist=Math.max(spanM/400,Math.min(spanM*12,cam.dist*f))}
+  function pan(dx,dy,dz){bump();const st=cam.dist*0.08;cam.t[0]+=dx*st;cam.t[2]-=dy*st;cam.t[1]+=dz*st}
+  function zoom(f){bump();cam.dist=Math.max(spanM/400,Math.min(spanM*12,cam.dist*f))}
 
   /* ---- draw ---- */
   function bindDraw(o,mode,alpha,tex){gl.bindBuffer(gl.ARRAY_BUFFER,o.p.b);gl.enableVertexAttribArray(A.p);gl.vertexAttribPointer(A.p,3,gl.FLOAT,false,0,0);gl.bindBuffer(gl.ARRAY_BUFFER,o.uv.b);gl.enableVertexAttribArray(A.uv);gl.vertexAttribPointer(A.uv,2,gl.FLOAT,false,0,0);gl.bindBuffer(gl.ARRAY_BUFFER,o.c.b);gl.enableVertexAttribArray(A.col);gl.vertexAttribPointer(A.col,4,gl.FLOAT,false,0,0);
     gl.uniform1f(U.alpha,alpha);gl.uniform1f(U.useTex,tex?1:0);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,tex||white);gl.uniform1i(U.tex,0);
     if(o.i){if(!o.i.ok)return;gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,o.i.b);gl.drawElements(mode,o.i.n,o.i.type,0)}else gl.drawArrays(mode,0,o.p.n)}
+  /* While the camera is moving the eye cannot resolve full detail anyway, so drop the render
+     scale and swap in the coarse terrain; 200 ms after the last input, draw it properly again. */
+  let busy=0,busyT=0;
+  function bump(){busy=1;clearTimeout(busyT);busyT=setTimeout(()=>{busy=0;draw()},200)}
   let raf=0;function draw(){if(raf)return;raf=requestAnimationFrame(()=>{raf=0;render()})}
-  function render(){const dpr=Math.min(2,window.devicePixelRatio||1);const w=cv.clientWidth,h=cv.clientHeight;if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr)}
+  function render(){const dpr=Math.min(2,window.devicePixelRatio||1)*(busy?0.62:1);const w=cv.clientWidth,h=cv.clientHeight;if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr)}
     gl.viewport(0,0,cv.width,cv.height);gl.clearColor(.965,.965,.953,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);matrices();gl.uniformMatrix4fv(U.M,false,MVP);gl.uniform1f(U.ve,ve);gl.uniform1f(U.zoff,0);
     gl.enable(gl.DEPTH_TEST);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.disable(gl.CULL_FACE);
     gl.depthMask(true);bindDraw(grid,gl.LINES,1,null);
     const sa=sOp.value/100;curt.forEach(o=>{gl.uniform1f(U.zoff,dzOf(o));bindDraw(o,gl.TRIANGLES,sa,o.tex)});gl.uniform1f(U.zoff,0);
     if(ground&&cbs.ground.checked)bindDraw(ground,gl.LINES,1,null);
     if(wellsGL&&cbs.holes.checked)bindDraw(wellsGL,gl.LINES,1,null);
-    const ta=tOp.value/100;if(terr&&ta>0){gl.depthMask(ta>.97);gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(1,1);bindDraw(terr,gl.TRIANGLES,ta,terr.tex);gl.disable(gl.POLYGON_OFFSET_FILL);gl.depthMask(true)}
+    const ta=tOp.value/100;if(terr&&ta>0){const op=ta>.99;gl.depthMask(ta>.97);if(op)gl.disable(gl.BLEND);
+      gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(1,1);
+      bindDraw(busy&&terr.lo?terr.lo:terr,gl.TRIANGLES,ta,terr.tex);
+      gl.disable(gl.POLYGON_OFFSET_FILL);if(op)gl.enable(gl.BLEND);gl.depthMask(true)}
     /* overlays */
+    labs.style.visibility=busy?'hidden':'visible';
+    if(!busy){
     labs.replaceChildren();if(cbs.labels.checked){curt.forEach(o=>{const r=o.r;const a=o.pts[0],b=o.pts[o.pts.length-1];[[a,o.end0?(r.a||''):''],[b,o.end1?(r.b||''):'']].forEach(([p,t])=>{if(!t)return;const q=project(p.x,(o.z1+dzOf(o))*ve,p.z);if(q){const d=$('div','x3-lab',t);d.style.left=q[0]+'px';d.style.top=(q[1]-4)+'px';labs.append(d)}})});
       if(cbs.ground.checked&&groundLabels.length<=12)groundLabels.forEach(g=>{const q=project(g.x,g.y*ve,g.z);const tt=(g.t||'').replace(/,.*$/,'');if(q&&tt&&!/^cross.section line$/i.test(tt)){const d=$('div','x3-lab',g.t.replace(/,.*$/,''));d.style.fontWeight='normal';d.style.fontSize='10px';d.style.color='#5b2a86';d.style.left=q[0]+'px';d.style.top=q[1]+'px';labs.append(d)}})}
-    axTicks.forEach(z=>{const q=project(axX+gstep*.07,z*ve,axZ);if(q){const d=$('div','x3-ax',(Math.round(z*FT/10)*10).toLocaleString()+' ft');d.style.left=q[0]+'px';d.style.top=q[1]+'px';labs.append(d)}});
+    axTicks.forEach(z=>{const q=project(axX+gstep*.07,z*ve,axZ);if(q){const d=$('div','x3-ax',(Math.round(z*FT/10)*10).toLocaleString()+' ft');d.style.left=q[0]+'px';d.style.top=q[1]+'px';labs.append(d)}});}
     const g=nArrow.querySelector('#x3na');if(g)g.setAttribute('transform',`rotate(${cam.pitch>88?cam.yaw:cam.yaw})`)}
 
   /* ---- picking ---- */
@@ -3379,7 +3419,7 @@ function openViewer(recs,opts={}){
   cv.addEventListener('pointermove',e=>{const rc=cv.getBoundingClientRect();if(drag){const dx=e.clientX-drag.x,dy=e.clientY-drag.y;drag.x=e.clientX;drag.y=e.clientY;drag.moved+=Math.abs(dx)+Math.abs(dy);
       const k=cam.dist/Math.max(cv.clientHeight,1)*0.9;
       if(drag.ct||drag.b===1){cam.t[1]+=dy*k}else if(drag.b===2||drag.sh){const yr=cam.yaw*Math.PI/180;const right=[Math.cos(yr),0,-Math.sin(yr)],fwd=[-Math.sin(yr),0,-Math.cos(yr)];const pk=cam.pitch>60?1:1/Math.max(.25,Math.sin(cam.pitch*Math.PI/180));cam.t=add(add(cam.t,scl(right,-dx*k)),scl(fwd,dy*k*pk))}
-      else{cam.yaw-=dx*0.3;cam.pitch=Math.max(-10,Math.min(89.5,cam.pitch+dy*0.3))}tip.style.display='none';draw();return}
+      else{cam.yaw-=dx*0.3;cam.pitch=Math.max(-10,Math.min(89.5,cam.pitch+dy*0.3))}bump();tip.style.display='none';draw();return}
     const h=pick(e.clientX-rc.left,e.clientY-rc.top);
     if(!h){const w=pickWell(e.clientX-rc.left,e.clientY-rc.top);
       if(w){const hx=c=>'#'+c.map(v=>Math.round(v*255).toString(16).padStart(2,'0')).join('');
@@ -3391,9 +3431,9 @@ function openViewer(recs,opts={}){
         tip.style.display='block';tip.style.left=Math.min(e.clientX-rc.left+14,rc.width-350)+'px';tip.style.top=(e.clientY-rc.top+14)+'px';cv.style.cursor='default';return}}
     if(h){const u=h.poly?h.o.r.units[h.poly.u]||{}:{};tip.innerHTML=`<b>${(h.o.r.title||'').replace(/</g,'&lt;')}</b><br>${h.poly?`<span class="x3-sw" style="background:${u.color||'#ccc'}"></span><b>${h.poly.u}</b> ${(u.name||'').replace(/</g,'&lt;')}<br>`:''}Elevation ${Math.round(h.zft).toLocaleString()} ft (${Math.round(h.zft/FT).toLocaleString()} m) as published${dzOf(h.o)?` · drawn ${dzOf(h.o)>0?'+':'−'}${Math.abs(Math.round(dzOf(h.o)*FT)).toLocaleString()} ft to fit terrain`:''} · ${(h.s/1000).toFixed(2)} km from ${h.o.r.a||'start'}<br><span style="color:#666">Click to open this section</span>`;tip.style.display='block';tip.style.left=Math.min(e.clientX-rc.left+14,rc.width-350)+'px';tip.style.top=(e.clientY-rc.top+14)+'px';cv.style.cursor='pointer'}else{tip.style.display='none';cv.style.cursor='grab'}});
   cv.addEventListener('pointerup',e=>{const rc=cv.getBoundingClientRect();if(drag&&drag.moved<4&&drag.b===0){const h=pick(e.clientX-rc.left,e.clientY-rc.top);if(h&&typeof slView==='function'){closeViewer();slView(h.o.r.id)}}drag=null;cv.style.cursor='grab'});
-  cv.addEventListener('wheel',e=>{e.preventDefault();if(e.shiftKey){cam.t[1]-=Math.sign(e.deltaY)*cam.dist*0.05}else zoom(e.deltaY>0?1.12:1/1.12);draw()},{passive:false});
+  cv.addEventListener('wheel',e=>{e.preventDefault();bump();if(e.shiftKey){cam.t[1]-=Math.sign(e.deltaY)*cam.dist*0.05}else zoom(e.deltaY>0?1.12:1/1.12);draw()},{passive:false});
   cv.addEventListener('keydown',e=>{const k=e.key;let h=true;if(k==='ArrowLeft'||k==='a')pan(-1,0,0);else if(k==='ArrowRight'||k==='d')pan(1,0,0);else if(k==='ArrowUp'||k==='w')pan(0,1,0);else if(k==='ArrowDown'||k==='s')pan(0,-1,0);else if(k==='PageUp'||k==='q'||k==='e'&&false)pan(0,0,1);else if(k==='PageDown'||k==='e')pan(0,0,-1);else if(k==='+'||k==='=')zoom(.8);else if(k==='-'||k==='_')zoom(1.25);else if(k==='Escape')closeViewer();else h=false;if(h){e.preventDefault();draw()}});
-  veIn.oninput=()=>{const old=ve;ve=+veIn.value;veOut.textContent=ve+'×';cam.t[1]=cam.t[1]/old*ve;draw()};
+  veIn.oninput=()=>{bump();const old=ve;ve=+veIn.value;veOut.textContent=ve+'×';cam.t[1]=cam.t[1]/old*ve;draw()};
   [tOp,sOp].forEach(i=>i.oninput=draw);tBase.onchange=()=>setBase();
   ['fault','water table','well','contact'].forEach(k=>cbs[k].onchange=()=>{redrawTextures();draw()});cbs.ground.onchange=draw;cbs.fit.onchange=draw;cbs.labels.onchange=draw;cbs.holes.onchange=draw;
   if(!CLIP){cbs.clip.checked=false;cbs.clip.disabled=true;cbs.clip.parentNode.style.display='none'}
